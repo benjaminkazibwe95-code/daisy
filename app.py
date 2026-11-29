@@ -175,13 +175,14 @@ def init_db():
     );
     CREATE TABLE IF NOT EXISTS sync_chats (
         id TEXT PRIMARY KEY, owner_id INTEGER, title TEXT,
-        messages TEXT DEFAULT '[]', updated_ms BIGINT DEFAULT 0, deleted INTEGER DEFAULT 0
+        messages TEXT DEFAULT '[]', updated_ms BIGINT DEFAULT 0, deleted INTEGER DEFAULT 0,
+        server_ms BIGINT DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS usage_hits (
         key TEXT, kind TEXT, ts_ms BIGINT
     );
     CREATE INDEX IF NOT EXISTS idx_usage_hits ON usage_hits (key, kind, ts_ms);
-    CREATE INDEX IF NOT EXISTS idx_sync_owner ON sync_chats (owner_id, updated_ms);
+    CREATE INDEX IF NOT EXISTS idx_sync_owner ON sync_chats (owner_id, server_ms);
     CREATE TABLE IF NOT EXISTS stats (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         words INTEGER DEFAULT 0, ingest_cycles INTEGER DEFAULT 0,
@@ -195,6 +196,7 @@ def init_db():
     else:
         conn.executescript(script)
     conn.execute("INSERT OR IGNORE INTO stats (id, words, ingest_cycles, log_tail) VALUES (1,0,0,'[]')")
+    _add_col(conn, "sync_chats", "server_ms", "BIGINT DEFAULT 0")
     _add_col(conn, "users", "google_sub", "TEXT")
     _add_col(conn, "users", "plus_until", "BIGINT")   # Daisy Plus is active while this (ms since 1970) is in the future
     conn.commit()
@@ -1101,20 +1103,21 @@ MAX_AVATAR_CHARS = 250_000
 @app.route("/api/sync/chats", methods=["GET"])
 @login_required
 def sync_chats_list():
-    """Chats changed after ?since=<ms>, oldest first, 100 at a time (deleted ones come back as tombstones)."""
+    """Chats changed after ?since=<cursor>, oldest first, 100 at a time (deleted ones come back as tombstones).
+    The cursor is the server's own clock, so a phone with a wrong clock cannot make another device miss a chat."""
     uid = session["user_id"]
     try:
         since = int(request.args.get("since", "0"))
     except ValueError:
         since = 0
     rows = db_fetchall(
-        "SELECT id, title, messages, updated_ms, deleted FROM sync_chats "
-        "WHERE owner_id=? AND updated_ms>? ORDER BY updated_ms ASC LIMIT 101", (uid, since))
+        "SELECT id, title, messages, updated_ms, deleted, server_ms FROM sync_chats "
+        "WHERE owner_id=? AND server_ms>? ORDER BY server_ms ASC LIMIT 101", (uid, since))
     more = len(rows) > 100
     out = []
     for r in rows[:100]:
         deleted = bool(r["deleted"])
-        out.append({"id": r["id"], "title": r["title"] or "", "updated": int(r["updated_ms"]), "deleted": deleted,
+        out.append({"id": r["id"], "title": r["title"] or "", "updated": int(r["updated_ms"]), "cursor": int(r["server_ms"] or 0), "deleted": deleted,
                     "messages": [] if deleted else json.loads(r["messages"] or "[]")})
     return jsonify({"chats": out, "more": more, "server_time": int(_time.time() * 1000)})
 
@@ -1122,6 +1125,9 @@ def sync_chats_list():
 @login_required
 def sync_chat_write(chat_id):
     uid = session["user_id"]
+    def _stamp():
+        last = db_fetchone("SELECT MAX(server_ms) AS m FROM sync_chats WHERE owner_id=?", (uid,))
+        return max(int(_time.time() * 1000), int((last["m"] if last else 0) or 0) + 1)
     chat_id = (chat_id or "")[:80]
     if not chat_id:
         return jsonify({"error": "bad id"}), 400
@@ -1131,7 +1137,7 @@ def sync_chat_write(chat_id):
         return jsonify({"error": "not found"}), 404
     if request.method == "DELETE":
         if existing:
-            db_execute("UPDATE sync_chats SET deleted=1, messages='[]', title='', updated_ms=? WHERE id=?", (now, chat_id))
+            db_execute("UPDATE sync_chats SET deleted=1, messages='[]', title='', updated_ms=?, server_ms=? WHERE id=?", (now, _stamp(), chat_id))
         return jsonify({"success": True, "updated": now})
     if len(request.get_data() or b"") > MAX_CHAT_BYTES:
         return jsonify({"error": "This chat is too large to sync."}), 413
@@ -1146,14 +1152,14 @@ def sync_chat_write(chat_id):
     if existing:
         if int(existing["updated_ms"] or 0) >= incoming:
             return jsonify({"success": True, "kept": "server", "updated": int(existing["updated_ms"])})
-        db_execute("UPDATE sync_chats SET title=?, messages=?, updated_ms=?, deleted=0 WHERE id=?",
-                   (title, json.dumps(messages), incoming, chat_id))
+        db_execute("UPDATE sync_chats SET title=?, messages=?, updated_ms=?, deleted=0, server_ms=? WHERE id=?",
+                   (title, json.dumps(messages), incoming, _stamp(), chat_id))
     else:
         n = db_fetchone("SELECT COUNT(*) AS n FROM sync_chats WHERE owner_id=? AND deleted=0", (uid,))
         if n and int(n["n"]) >= MAX_SYNC_CHATS:
             return jsonify({"error": "Too many saved chats."}), 413
-        db_execute("INSERT INTO sync_chats (id, owner_id, title, messages, updated_ms) VALUES (?,?,?,?,?)",
-                   (chat_id, uid, title, json.dumps(messages), incoming))
+        db_execute("INSERT INTO sync_chats (id, owner_id, title, messages, updated_ms, server_ms) VALUES (?,?,?,?,?,?)",
+                   (chat_id, uid, title, json.dumps(messages), incoming, _stamp()))
     return jsonify({"success": True, "updated": incoming})
 
 @app.route("/api/sync/profile", methods=["GET", "PUT"])
