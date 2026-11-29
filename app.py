@@ -128,6 +128,18 @@ def get_db():
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
+def _add_col(conn, table, col, decl):
+    """Adds a column to an existing table once (SQLite has no IF NOT EXISTS for columns)."""
+    try:
+        if USE_PG:
+            conn.execute("ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s %s" % (table, col, decl))
+        else:
+            have = [r[1] for r in conn.execute("PRAGMA table_info(%s)" % table).fetchall()]
+            if col not in have:
+                conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, col, decl))
+    except Exception as e:
+        print("migration note:", table, col, e)
+
 def init_db():
     conn = get_db()
     script = """
@@ -156,6 +168,20 @@ def init_db():
         user_id INTEGER, question TEXT, answer TEXT, reason TEXT,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
+    CREATE TABLE IF NOT EXISTS user_data (
+        user_id INTEGER PRIMARY KEY,
+        memory TEXT DEFAULT '', memory_ms BIGINT DEFAULT 0,
+        avatar TEXT DEFAULT '', avatar_ms BIGINT DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS sync_chats (
+        id TEXT PRIMARY KEY, owner_id INTEGER, title TEXT,
+        messages TEXT DEFAULT '[]', updated_ms BIGINT DEFAULT 0, deleted INTEGER DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS usage_hits (
+        key TEXT, kind TEXT, ts_ms BIGINT
+    );
+    CREATE INDEX IF NOT EXISTS idx_usage_hits ON usage_hits (key, kind, ts_ms);
+    CREATE INDEX IF NOT EXISTS idx_sync_owner ON sync_chats (owner_id, updated_ms);
     CREATE TABLE IF NOT EXISTS stats (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         words INTEGER DEFAULT 0, ingest_cycles INTEGER DEFAULT 0,
@@ -169,6 +195,8 @@ def init_db():
     else:
         conn.executescript(script)
     conn.execute("INSERT OR IGNORE INTO stats (id, words, ingest_cycles, log_tail) VALUES (1,0,0,'[]')")
+    _add_col(conn, "users", "google_sub", "TEXT")
+    _add_col(conn, "users", "plus_until", "BIGINT")   # Daisy Plus is active while this (ms since 1970) is in the future
     conn.commit()
     conn.close()
 
@@ -329,11 +357,16 @@ def login():
         email = (d.get("email") or "").strip().lower()
         password = d.get("password") or ""
         row = db_fetchone("SELECT * FROM users WHERE email=?", (email,))
+        if row and not row["password"]:
+            msg = "That account uses Google. Tap Continue with Google to sign in."
+            if is_json:
+                return jsonify({"error": msg}), 401
+            return render_template("login.html", error=msg)
         if row and check_password_hash(row["password"], password):
             session["user_id"] = row["id"]
             session.permanent = True
             if is_json:
-                return jsonify({"success": True, "user": {"name": row["name"], "email": row["email"]}})
+                return jsonify({"success": True, "user": {"name": row["name"], "email": row["email"], "plan": _plan_of(row)}})
             return redirect(request.args.get("next") or "/")
         if is_json:
             return jsonify({"error": "Wrong email or password."}), 401
@@ -372,7 +405,10 @@ def register():
 
 @app.route("/auth/me")
 def auth_me():
-    return jsonify({"user": current_user()})
+    u = current_user()
+    if u:
+        u["plan"] = "plus" if is_paid_user() else "free"
+    return jsonify({"user": u})
 
 @app.route("/auth/logout", methods=["POST"])
 def auth_logout():
@@ -410,10 +446,17 @@ PAID_EMAILS = {e.strip().lower() for e in os.environ.get("DAISY_PAID_EMAILS", ""
 def is_paid_user():
     """Until real billing exists, paid people are the emails listed in DAISY_PAID_EMAILS (comma separated)."""
     uid = session.get("user_id")
-    if not uid or not PAID_EMAILS:
+    if not uid:
         return False
-    row = db_fetchone("SELECT email FROM users WHERE id=?", (uid,))
-    return bool(row and (row["email"] or "").lower() in PAID_EMAILS)
+    row = db_fetchone("SELECT email, plus_until FROM users WHERE id=?", (uid,))
+    if not row:
+        return False
+    if PAID_EMAILS and (row["email"] or "").lower() in PAID_EMAILS:
+        return True
+    try:
+        return bool(row["plus_until"] and int(row["plus_until"]) > int(_time.time() * 1000))
+    except Exception:
+        return False
 
 def _limit_who():
     uid = session.get("user_id")
@@ -422,9 +465,35 @@ def _limit_who():
     ip = (request.headers.get("X-Forwarded-For", "").split(",")[0].strip() or request.remote_addr or "?")
     return "ip" + ip, LIMIT_GUEST
 
+def _db_hit(key, kind, cap, window_s):
+    """Counts one hit in the database. Returns (allowed, resets_at_epoch)."""
+    now = int(_time.time() * 1000)
+    start = now - int(window_s * 1000)
+    conn = get_db()
+    try:
+        rows = conn.execute("SELECT ts_ms FROM usage_hits WHERE key=? AND kind=? AND ts_ms>? ORDER BY ts_ms",
+                            (key, kind, start)).fetchall()
+        if len(rows) >= cap:
+            return False, int(rows[0]["ts_ms"]) / 1000.0 + window_s
+        conn.execute("INSERT INTO usage_hits (key, kind, ts_ms) VALUES (?,?,?)", (key, kind, now))
+        if secrets.randbelow(50) == 0:   # tidy old rows now and then
+            conn.execute("DELETE FROM usage_hits WHERE ts_ms<?", (now - 3 * 86400 * 1000,))
+        conn.commit()
+        return True, 0
+    finally:
+        conn.close()
+
 def check_limit():
     """Counts this message. Returns (allowed, limit, resets_at_epoch)."""
     key, cap = _limit_who()
+    try:
+        ok, reset = _db_hit(key, "msg", cap, LIMIT_HOURS * 3600)
+        return ok, cap, reset
+    except Exception as e:
+        print("limit db fallback:", e)
+    return _mem_check_limit(key, cap)
+
+def _mem_check_limit(key, cap):
     now = _time.time(); window = LIMIT_HOURS * 3600
     with _hits_lock:
         times = [x for x in _hits.get(key, []) if now - x < window]
@@ -448,6 +517,11 @@ def check_look():
     key, _ = _limit_who()
     cap = LOOK_PAID if is_paid_user() else LOOK_FREE
     now = _time.time(); window = LIMIT_HOURS * 3600 * 4.8   # about a day
+    try:
+        ok, reset = _db_hit(key, "look", cap, window)
+        return ok, cap, reset
+    except Exception as e:
+        print("look limit db fallback:", e)
     with _hits_lock:
         times = [x for x in _look_hits.get(key, []) if now - x < window]
         if len(times) >= cap:
@@ -965,6 +1039,162 @@ def api_project_chat(project_id, chat_id):
         return jsonify({"error": "not found"}), 404
     return jsonify({"id": row["id"], "title": row["title"], "messages": json.loads(row["messages"] or "[]")})
 
+
+# ── GOOGLE SIGN-IN (the app sends Google's ID token; we check it and sign the person in) ──
+GOOGLE_CLIENT_IDS = [x.strip() for x in os.environ.get("GOOGLE_CLIENT_ID", "").split(",") if x.strip()]
+
+def _plan_of(row):
+    try:
+        email = (row["email"] or "").lower()
+        if PAID_EMAILS and email in PAID_EMAILS:
+            return "plus"
+        pu = row["plus_until"]
+        return "plus" if pu and int(pu) > int(_time.time() * 1000) else "free"
+    except Exception:
+        return "free"
+
+@app.route("/auth/google", methods=["POST"])
+def auth_google():
+    if not GOOGLE_CLIENT_IDS:
+        return jsonify({"error": "Google sign-in is not set up on the server yet."}), 503
+    d = request.get_json(silent=True) or {}
+    token = (d.get("id_token") or "").strip()
+    if not token:
+        return jsonify({"error": "Missing Google token."}), 400
+    try:
+        from google.oauth2 import id_token as _gid
+        from google.auth.transport import requests as _greq
+        info = _gid.verify_oauth2_token(token, _greq.Request())
+    except Exception as e:
+        print("google token rejected:", e)
+        return jsonify({"error": "Google could not confirm this sign-in. Try again."}), 401
+    if info.get("aud") not in GOOGLE_CLIENT_IDS or info.get("iss") not in ("accounts.google.com", "https://accounts.google.com"):
+        return jsonify({"error": "This Google sign-in is not for Daisy."}), 401
+    if not info.get("email_verified"):
+        return jsonify({"error": "Your Google email is not verified."}), 401
+    sub = str(info.get("sub") or "")
+    email = (info.get("email") or "").strip().lower()
+    name = (info.get("name") or email.split("@")[0] or "")[:100]
+    if not sub or not email:
+        return jsonify({"error": "Google did not return an account."}), 401
+    row = db_fetchone("SELECT * FROM users WHERE google_sub=?", (sub,))
+    if not row:
+        row = db_fetchone("SELECT * FROM users WHERE email=?", (email,))
+        if row:
+            # Same verified email: link it. The old password is removed because a password
+            # sign-up never proved the email was theirs; Google just did.
+            db_execute("UPDATE users SET google_sub=?, password=NULL WHERE id=?", (sub, row["id"]))
+        else:
+            uid_new = db_insert("INSERT INTO users (name, email, password, google_sub) VALUES (?,?,?,?)",
+                                (name, email, None, sub))
+            row = db_fetchone("SELECT * FROM users WHERE id=?", (uid_new,))
+    session["user_id"] = row["id"]
+    session.permanent = True
+    return jsonify({"success": True, "user": {"name": row["name"] or name, "email": row["email"], "plan": _plan_of(row)}})
+
+# ── SYNC (chats, memory and profile picture follow the person; files stay on the phone) ──
+MAX_SYNC_CHATS = 1000
+MAX_CHAT_BYTES = 1_500_000
+MAX_MEMORY_CHARS = 60_000
+MAX_AVATAR_CHARS = 250_000
+
+@app.route("/api/sync/chats", methods=["GET"])
+@login_required
+def sync_chats_list():
+    """Chats changed after ?since=<ms>, oldest first, 100 at a time (deleted ones come back as tombstones)."""
+    uid = session["user_id"]
+    try:
+        since = int(request.args.get("since", "0"))
+    except ValueError:
+        since = 0
+    rows = db_fetchall(
+        "SELECT id, title, messages, updated_ms, deleted FROM sync_chats "
+        "WHERE owner_id=? AND updated_ms>? ORDER BY updated_ms ASC LIMIT 101", (uid, since))
+    more = len(rows) > 100
+    out = []
+    for r in rows[:100]:
+        deleted = bool(r["deleted"])
+        out.append({"id": r["id"], "title": r["title"] or "", "updated": int(r["updated_ms"]), "deleted": deleted,
+                    "messages": [] if deleted else json.loads(r["messages"] or "[]")})
+    return jsonify({"chats": out, "more": more, "server_time": int(_time.time() * 1000)})
+
+@app.route("/api/sync/chats/<chat_id>", methods=["PUT", "DELETE"])
+@login_required
+def sync_chat_write(chat_id):
+    uid = session["user_id"]
+    chat_id = (chat_id or "")[:80]
+    if not chat_id:
+        return jsonify({"error": "bad id"}), 400
+    now = int(_time.time() * 1000)
+    existing = db_fetchone("SELECT id, owner_id, updated_ms FROM sync_chats WHERE id=?", (chat_id,))
+    if existing and existing["owner_id"] != uid:
+        return jsonify({"error": "not found"}), 404
+    if request.method == "DELETE":
+        if existing:
+            db_execute("UPDATE sync_chats SET deleted=1, messages='[]', title='', updated_ms=? WHERE id=?", (now, chat_id))
+        return jsonify({"success": True, "updated": now})
+    if len(request.get_data() or b"") > MAX_CHAT_BYTES:
+        return jsonify({"error": "This chat is too large to sync."}), 413
+    data = request.get_json(silent=True) or {}
+    title = (data.get("title") or "Untitled")[:120]
+    messages = (data.get("messages") or [])[:500]
+    try:
+        incoming = int(data.get("updated") or now)
+    except (TypeError, ValueError):
+        incoming = now
+    incoming = min(incoming, now + 60_000)   # a wrong phone clock cannot win forever
+    if existing:
+        if int(existing["updated_ms"] or 0) >= incoming:
+            return jsonify({"success": True, "kept": "server", "updated": int(existing["updated_ms"])})
+        db_execute("UPDATE sync_chats SET title=?, messages=?, updated_ms=?, deleted=0 WHERE id=?",
+                   (title, json.dumps(messages), incoming, chat_id))
+    else:
+        n = db_fetchone("SELECT COUNT(*) AS n FROM sync_chats WHERE owner_id=? AND deleted=0", (uid,))
+        if n and int(n["n"]) >= MAX_SYNC_CHATS:
+            return jsonify({"error": "Too many saved chats."}), 413
+        db_execute("INSERT INTO sync_chats (id, owner_id, title, messages, updated_ms) VALUES (?,?,?,?,?)",
+                   (chat_id, uid, title, json.dumps(messages), incoming))
+    return jsonify({"success": True, "updated": incoming})
+
+@app.route("/api/sync/profile", methods=["GET", "PUT"])
+@login_required
+def sync_profile():
+    uid = session["user_id"]
+    row = db_fetchone("SELECT * FROM user_data WHERE user_id=?", (uid,))
+    if request.method == "GET":
+        return jsonify({
+            "memory": (row["memory"] if row else "") or "", "memory_updated": int(row["memory_ms"] or 0) if row else 0,
+            "avatar": (row["avatar"] if row else "") or "", "avatar_updated": int(row["avatar_ms"] or 0) if row else 0,
+        })
+    data = request.get_json(silent=True) or {}
+    now = int(_time.time() * 1000)
+    if not row:
+        db_execute("INSERT OR IGNORE INTO user_data (user_id) VALUES (?)", (uid,))
+        row = db_fetchone("SELECT * FROM user_data WHERE user_id=?", (uid,))
+    if "memory" in data:
+        mem = data.get("memory") or ""
+        if not isinstance(mem, str) or len(mem) > MAX_MEMORY_CHARS:
+            return jsonify({"error": "Memory is too large."}), 413
+        try:
+            inc = int(data.get("memory_updated") or now)
+        except (TypeError, ValueError):
+            inc = now
+        inc = min(inc, now + 60_000)
+        if inc > int(row["memory_ms"] or 0):
+            db_execute("UPDATE user_data SET memory=?, memory_ms=? WHERE user_id=?", (mem, inc, uid))
+    if "avatar" in data:
+        av = data.get("avatar") or ""
+        if not isinstance(av, str) or len(av) > MAX_AVATAR_CHARS:
+            return jsonify({"error": "That picture is too large."}), 413
+        try:
+            inc = int(data.get("avatar_updated") or now)
+        except (TypeError, ValueError):
+            inc = now
+        inc = min(inc, now + 60_000)
+        if inc > int(row["avatar_ms"] or 0):
+            db_execute("UPDATE user_data SET avatar=?, avatar_ms=? WHERE user_id=?", (av, inc, uid))
+    return jsonify({"success": True})
+
 # ── ACCOUNT DELETION (Google Play requires this in the app AND on the web) ──
 def delete_user_data(uid):
     owned = db_fetchall("SELECT id FROM projects WHERE owner_id=?", (uid,))
@@ -973,6 +1203,9 @@ def delete_user_data(uid):
         db_execute("DELETE FROM project_members WHERE project_id=?", (pr["id"],))
         db_execute("DELETE FROM projects WHERE id=?", (pr["id"],))
     db_execute("DELETE FROM chats WHERE owner_id=?", (uid,))
+    db_execute("DELETE FROM sync_chats WHERE owner_id=?", (uid,))
+    db_execute("DELETE FROM user_data WHERE user_id=?", (uid,))
+    db_execute("DELETE FROM usage_hits WHERE key=?", ("u%s" % uid,))
     db_execute("DELETE FROM project_members WHERE user_id=?", (uid,))
     db_execute("DELETE FROM users WHERE id=?", (uid,))
 
@@ -987,7 +1220,11 @@ def api_account_delete():
     else:
         email = (d.get("email") or "").strip().lower()
         row = db_fetchone("SELECT * FROM users WHERE email=?", (email,)) if email else None
-    if not row or not check_password_hash(row["password"], password):
+    if row and uid and not row["password"]:
+        # A Google account has no password: being signed in plus typing DELETE is the confirmation.
+        if (d.get("confirm") or "").strip().upper() != "DELETE":
+            return jsonify({"error": "Type DELETE to confirm."}), 401
+    elif not row or not row["password"] or not check_password_hash(row["password"], password):
         return jsonify({"error": "That email or password is not correct."}), 401
     delete_user_data(row["id"])
     session.clear()
