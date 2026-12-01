@@ -27,6 +27,8 @@ ENV VARS to set on your host (Render, etc.):
   DAISY_PAID_EMAILS    = comma separated account emails that get PRO while testing
   DAISY_PLUS_EMAILS    = comma separated account emails that get PLUS while testing
   DAISY_MODEL_FAST     = claude-haiku-5-5 (default): the brain for guests, Free and Plus. DAISY_MODEL (Sonnet) is Pro
+  GOOGLE_PLAY_SERVICE_ACCOUNT = the whole JSON key of the Google Cloud service account that may read Play subscriptions (Render > Environment)
+  PLAY_PACKAGE         = com.trustedbiz.daisy (default)
   DAISY_PRO_SONNET     = Pro messages per day on Sonnet before Pro carries on with the fast brain (default 20)
   DAISY_LOOK_FREE/PLUS/PRO = camera looks per day (default 3 / 15 / 40)
   DAISY_LIMIT_PLUS / DAISY_LIMIT_PAID = messages per day for Plus (80) / Pro (200)
@@ -181,6 +183,10 @@ def init_db():
         id TEXT PRIMARY KEY, owner_id INTEGER, title TEXT,
         messages TEXT DEFAULT '[]', updated_ms BIGINT DEFAULT 0, deleted INTEGER DEFAULT 0,
         server_ms BIGINT DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS purchases (
+        token TEXT PRIMARY KEY, user_id INTEGER, product_id TEXT, tier TEXT,
+        expiry_ms BIGINT DEFAULT 0, state TEXT, checked_ms BIGINT DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS usage_hits (
         key TEXT, kind TEXT, ts_ms BIGINT
@@ -417,6 +423,7 @@ def register():
 def auth_me():
     u = current_user()
     if u:
+        billing_refresh(u.get("id") or session.get("user_id"))
         u["plan"] = user_tier() if user_tier() != "guest" else "free"
     return jsonify({"user": u})
 
@@ -544,6 +551,120 @@ def _mem_check_limit(key, cap):
             for k in list(_hits)[:5000]:
                 _hits.pop(k, None)
     return True, cap, 0
+
+# ── GOOGLE PLAY BILLING: the app sends a purchase token, we ask Google if it is real, then upgrade the account ──
+PLAY_PACKAGE = os.environ.get("PLAY_PACKAGE", "com.trustedbiz.daisy")
+PLAY_PRODUCTS = {"daisy_plus_monthly": "plus", "daisy_pro_monthly": "pro"}
+_play_sess = {"s": None}
+_TIER_RANK = {"free": 0, "plus": 1, "pro": 2}
+
+def _play_session():
+    if _play_sess["s"] is None:
+        raw = os.environ.get("GOOGLE_PLAY_SERVICE_ACCOUNT", "").strip()
+        if not raw:
+            return None
+        from google.oauth2 import service_account          # lazy: only needed once billing is switched on
+        from google.auth.transport.requests import AuthorizedSession
+        creds = service_account.Credentials.from_service_account_info(
+            json.loads(raw), scopes=["https://www.googleapis.com/auth/androidpublisher"])
+        _play_sess["s"] = AuthorizedSession(creds)
+    return _play_sess["s"]
+
+def _play_get(token):
+    """Asks Google about one subscription purchase. Returns (json_or_None, error_text_or_None)."""
+    sess = _play_session()
+    if sess is None:
+        return None, "Billing is not switched on yet on the server."
+    url = ("https://androidpublisher.googleapis.com/androidpublisher/v3/applications/%s/purchases/subscriptionsv2/tokens/%s"
+           % (PLAY_PACKAGE, __import__("urllib.parse").parse.quote(token, safe="")))
+    try:
+        r = sess.get(url, timeout=20)
+    except Exception as e:
+        return None, "Could not reach Google Play (%s)." % e.__class__.__name__
+    if r.status_code != 200:
+        print("[billing] google said", r.status_code, r.text[:200])
+        return None, "Google Play did not accept that purchase."
+    return r.json(), None
+
+def _parse_iso_ms(t):
+    from datetime import timezone
+    try:
+        return int(datetime.fromisoformat(t.replace("Z", "+00:00")).astimezone(timezone.utc).timestamp() * 1000)
+    except Exception:
+        return 0
+
+def _entitled(info):
+    """(product_id, expiry_ms, entitled) from Google's subscriptionsv2 answer."""
+    state = info.get("subscriptionState", "")
+    items = info.get("lineItems") or []
+    if not items:
+        return "", 0, False
+    it = items[0]
+    expiry = _parse_iso_ms(it.get("expiryTime", ""))
+    ok = state in ("SUBSCRIPTION_STATE_ACTIVE", "SUBSCRIPTION_STATE_CANCELED", "SUBSCRIPTION_STATE_IN_GRACE_PERIOD") and expiry > int(_time.time() * 1000)
+    return it.get("productId", ""), expiry, ok
+
+def _apply_purchases(uid):
+    """Gives the account the best plan any of its purchases still earns, and its latest expiry."""
+    now = int(_time.time() * 1000)
+    rows = db_fetchall("SELECT tier, expiry_ms FROM purchases WHERE user_id=? AND expiry_ms>?", (uid, now)) or []
+    best, until = "free", 0
+    for r in rows:
+        t = r["tier"]
+        if _TIER_RANK.get(t, 0) > _TIER_RANK[best] or (t == best and int(r["expiry_ms"]) > until):
+            best, until = t, int(r["expiry_ms"])
+    if best == "free":
+        db_execute("UPDATE users SET plus_until=0, plan_tier=NULL WHERE id=?", (uid,))
+    else:
+        db_execute("UPDATE users SET plus_until=?, plan_tier=? WHERE id=?", (until, best, uid))
+    return best
+
+def _verify_token(uid, token, claimed_product=None):
+    """Checks one token with Google and records it. Returns (ok, tier, error)."""
+    owner = db_fetchone("SELECT user_id FROM purchases WHERE token=?", (token,))
+    if owner and int(owner["user_id"]) != int(uid):
+        return False, "free", "That purchase already belongs to another Daisy account."
+    info, err = _play_get(token)
+    if err:
+        return False, "free", err
+    product, expiry, ok = _entitled(info)
+    tier = PLAY_PRODUCTS.get(product)
+    if not tier:
+        return False, "free", "That purchase is not a Daisy plan."
+    now = int(_time.time() * 1000)
+    if owner:
+        db_execute("UPDATE purchases SET product_id=?, tier=?, expiry_ms=?, state=?, checked_ms=? WHERE token=?",
+                   (product, tier, expiry if ok else 0, info.get("subscriptionState", ""), now, token))
+    else:
+        db_execute("INSERT INTO purchases (token, user_id, product_id, tier, expiry_ms, state, checked_ms) VALUES (?,?,?,?,?,?,?)",
+                   (token, uid, product, tier, expiry if ok else 0, info.get("subscriptionState", ""), now))
+    best = _apply_purchases(uid)
+    return ok, best, (None if ok else "That subscription is not active.")
+
+@app.route("/api/billing/verify", methods=["POST"])
+def billing_verify():
+    uid = session.get("user_id")
+    if not uid:
+        return jsonify({"ok": False, "error": "Sign in first."}), 401
+    data = request.get_json(silent=True) or {}
+    token = (data.get("purchase_token") or "").strip()
+    if not token or len(token) > 2000:
+        return jsonify({"ok": False, "error": "Missing purchase."}), 400
+    ok, tier, err = _verify_token(uid, token, data.get("product_id"))
+    code = 200 if ok else (409 if err and "another" in err else 402)
+    return jsonify({"ok": ok, "plan": tier, "error": err}), code
+
+def billing_refresh(uid):
+    """Called from /auth/me: if a saved purchase is about to end or has ended, ask Google again (renewals, cancellations)."""
+    try:
+        now = int(_time.time() * 1000)
+        rows = db_fetchall("SELECT token, expiry_ms, checked_ms FROM purchases WHERE user_id=?", (uid,)) or []
+        for r in rows:
+            stale = (now - int(r["checked_ms"] or 0)) > 3600 * 1000
+            if stale and int(r["expiry_ms"] or 0) < now + 2 * 86400 * 1000:
+                _verify_token(uid, r["token"])
+    except Exception as e:
+        print("[billing] refresh problem:", e)
 
 # ── LOOK (camera) limits: a small free taste, a big allowance on the paid tier ──
 _look_hits = {}

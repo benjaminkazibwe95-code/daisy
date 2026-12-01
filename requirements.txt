@@ -10,3 +10,4 @@ numpy
 psycopg2-binary
 httpx
 pillow
+google-auth
