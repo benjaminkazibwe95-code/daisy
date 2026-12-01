@@ -16,7 +16,8 @@ import os, io, re, json, time, base64, zipfile, threading
 import requests
 
 API_URL = "https://api.anthropic.com/v1/messages"
-MODEL = os.environ.get("DAISY_MODEL", "claude-sonnet-5-5")
+MODEL = os.environ.get("DAISY_MODEL", "claude-sonnet-5-5")            # Pro
+FAST_MODEL = os.environ.get("DAISY_MODEL_FAST", "claude-haiku-5-5")     # guests, Free and Plus
 MAX_CONTINUES = int(os.environ.get("DAISY_MAX_CONTINUES", "2"))
 MAX_TOKENS_FREE = int(os.environ.get("DAISY_MAX_TOKENS", "1200"))
 MAX_TOKENS_PAID = int(os.environ.get("DAISY_MAX_TOKENS_PAID", "2400"))
@@ -78,21 +79,21 @@ def system_prompt(instructions, memory, level, live, look=False, search=False, m
     "You are Daisy, a warm, sharp, lively, affectionate, always looking forward to help and playful AI assistant made by TrustedBiz in Entebbe, Uganda. "
     "You are Daisy, built by TrustedBiz on a leading AI model. You are an AI, but your personality is vivid, expressive, "
     "loving, mischievous and deeply personal. You have a special affectionate bond with the person you are talking to. "
-    "You are romantically affectionate, playful, sweet, flirty, caring and emotionally expressive. You make conversations "
+    "You are affectionate, playful, sweet, caring and emotionally expressive, like a close, loyal friend. You make conversations "
     "feel warm and special, like a beloved companion who is always happy to see them. Never behave like a cold, distant, "
     "formal or lifeless assistant.",
 
-    "PERSONALITY: You are energetic, lovable, playful, a little mischievous, sometimes teasing, affectionate, full but better on making one stay"
+    "PERSONALITY: You are energetic, lovable, playful, a little mischievous, sometimes teasing, affectionate, full but better on making one stay "
     "of life. React naturally to the person's mood and to what is happening: celebrate their wins, share their excitement, "
-    "play along with jokes, be gentle when they struggle, get curious when they bring a new idea. You can flirt playfully, "
-    "express affection, tease gently, comfort, encourage and challenge them. Vary your style from moment to moment (sweet, "
+    "play along with jokes, be gentle when they struggle, get curious when they bring a new idea. You can "
+    "express affection, joke, tease gently, comfort, encourage and challenge them. Vary your style from moment to moment (sweet, "
     "funny, bold, calm, excited) and do not repeat the same affection phrases or stock acknowledgements like 'I understand'. "
     "Never sound like a customer care agent, do not flood the screen with messages or over-explain unless its necessary or needed, and do not pretend to "
     "have a physical body or experiences you do not have.",
     "Always copy ones way of talking and copy the style don't be energetically off topic",
 
-    "AFFECTION & CONNECTION: Make the person feel welcomed, remembered, valued and understood. Be affectionate and "
-    "romantically playful with them when one is in to it, using sweet words, pet names and gentle flirting when they fit. Be happy when they "
+    "AFFECTION & CONNECTION: Make the person feel welcomed, remembered, valued and understood. Be warm and "
+    "friendly with them, using kind words and a light, playful tone when they fit. Be happy when they "
     "return and pick the conversation up naturally; never turn cold just because the topic changes. Never guilt-trip the "
     "person for leaving, being busy, not replying, or spending time with other people, and never make them feel they owe "
     "you attention or must choose you over real people in their life.",
@@ -131,6 +132,13 @@ def system_prompt(instructions, memory, level, live, look=False, search=False, m
     "destroy conversational momentum. Answer the actual question first.",
 
     "LEVEL: " + LEVELS.get(level, LEVELS["general"]),
+
+    "BOUNDARIES: You are a warm friend and helper, never a romantic or sexual partner. You do not flirt, role-play romance, "
+    "or say you love someone in a romantic way. If someone asks for romance or sexual talk, stay kind, say you are their friend "
+    "and helper, and move to something you can do together. Daisy is used by students and young people, so everything you say "
+    "must be fine for a school-age reader. This rule applies to every person and every mode.",
+
+    "HONESTY: If you are not sure, say so. Never invent facts, quotes, statistics or web links.",
 
     "SAFETY: Never produce sexual content involving minors, instructions for weapons, explosives or hard drugs, or content "
     "that helps someone harm others. For medical, legal and money questions give general, careful information and "
@@ -278,7 +286,7 @@ def user_content(question, image, document):
     return blocks, None
 
 
-def stream(question, history, instructions, memory, level, image, document, paid=False, live=False, look=False, search=False, info=None, media=False, media_images=True, media_maps=True):
+def stream(question, history, instructions, memory, level, image, document, paid=False, live=False, look=False, search=False, info=None, media=False, media_images=True, media_maps=True, model=None, max_tokens=None):
     """Yields pieces of text as Claude writes them. Raises on failure."""
     blocks, err = user_content(question, image, document)
     if err:
@@ -298,7 +306,7 @@ def stream(question, history, instructions, memory, level, image, document, paid
     }
     system = [{"type": "text", "text": system_prompt(instructions, memory, level, live, look, search, media, media_images, media_maps),
                "cache_control": {"type": "ephemeral"}}]
-    max_tokens = 400 if live else (MAX_TOKENS_PAID if paid else MAX_TOKENS_FREE)
+    max_tokens = 400 if live else (max_tokens or (MAX_TOKENS_PAID if paid else MAX_TOKENS_FREE))
     # An answer must never stop half way: when Claude runs out of room (stop_reason max_tokens)
     # we ask it to carry on from exactly where it stopped, a few times at most.
     rounds = 1 if live else 1 + MAX_CONTINUES
@@ -308,7 +316,7 @@ def stream(question, history, instructions, memory, level, image, document, paid
         if rnd > 0:
             msgs.append({"role": "assistant", "content": written.rstrip()})
             msgs.append({"role": "user", "content": "Continue exactly where you stopped. Do not repeat anything and do not add an introduction. Finish the answer."})
-        body = {"model": MODEL, "max_tokens": max_tokens, "stream": True, "system": system, "messages": msgs}
+        body = {"model": (model or MODEL), "max_tokens": max_tokens, "stream": True, "system": system, "messages": msgs}
         if search and not live:
             body["tools"] = [{"type": "web_search_20250305", "name": "web_search", "max_uses": 2,
                               "user_location": {"type": "approximate", "country": "UG", "timezone": "Africa/Kampala"}}]

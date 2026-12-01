@@ -16,16 +16,20 @@ ENV VARS to set on your host (Render, etc.):
   TRUSTEDBIZ_API_URL   = https://trustedbiz.co.ug   (no trailing slash)
   ADMIN_KEY            = a long secret only you know. Opens /console once per browser:
                           https://YOUR-SITE/console?key=ADMIN_KEY   (without it the console is locked)
-  DAISY_LIMIT_USER     = messages per window for signed-in people (default 40)
-  DAISY_LIMIT_GUEST    = messages per window for guests (default 12)
-  DAISY_LIMIT_HOURS    = the window in hours (default 5)
+  DAISY_LIMIT_USER     = messages per window for signed-in free people (default 10)
+  DAISY_LIMIT_GUEST    = messages per window for guests (default 5)
+  DAISY_LIMIT_HOURS    = the window in hours (default 24 = per day)
+  DAISY_IMG_FREE/PLUS/PRO  = photo or file uploads per day (default 2 / 10 / 40)
+  DAISY_LIVE_FREE/PLUS/PRO = live voice turns per day (default 8 / 30 / 90)
   ANTHROPIC_API_KEY    = your Anthropic key. Turns the big brain (Claude Sonnet) on. Leave it out and Daisy uses her own brain
   DAISY_MODEL          = claude-sonnet-5-5 (default)
   DAISY_DAILY_CALLS    = most big-brain answers per day for the whole server (default 3000), a spending safety
-  DAISY_PAID_EMAILS    = comma separated account emails that get the paid tier (higher limits, longer answers) while testing
-  DAISY_LOOK_FREE      = camera looks per day for free people (default 6)
-  DAISY_LOOK_PAID      = camera looks per day on the paid tier (default 200)
-  DAISY_LIMIT_PAID     = messages per window for paid people (default 250)
+  DAISY_PAID_EMAILS    = comma separated account emails that get PRO while testing
+  DAISY_PLUS_EMAILS    = comma separated account emails that get PLUS while testing
+  DAISY_MODEL_FAST     = claude-haiku-5-5 (default): the brain for guests, Free and Plus. DAISY_MODEL (Sonnet) is Pro
+  DAISY_PRO_SONNET     = Pro messages per day on Sonnet before Pro carries on with the fast brain (default 20)
+  DAISY_LOOK_FREE/PLUS/PRO = camera looks per day (default 3 / 15 / 40)
+  DAISY_LIMIT_PLUS / DAISY_LIMIT_PAID = messages per day for Plus (80) / Pro (200)
   DATABASE_URL         = your free Neon Postgres link. This is what keeps accounts permanently.
   DAISY_DB_PATH        = /var/data/daisy.db   (a Render persistent disk, so accounts survive restarts)
   DAISY_CORRECTIONS_FILE = /var/data/daisy_corrections.json
@@ -201,6 +205,7 @@ def init_db():
     except Exception as e:
         print("migration note: index", e)
     _add_col(conn, "users", "google_sub", "TEXT")
+    _add_col(conn, "users", "plan_tier", "TEXT")      # "plus" or "pro" while plus_until is in the future
     _add_col(conn, "users", "plus_until", "BIGINT")   # Daisy Plus is active while this (ms since 1970) is in the future
     conn.commit()
     conn.close()
@@ -412,7 +417,7 @@ def register():
 def auth_me():
     u = current_user()
     if u:
-        u["plan"] = "plus" if is_paid_user() else "free"
+        u["plan"] = user_tier() if user_tier() != "guest" else "free"
     return jsonify({"user": u})
 
 @app.route("/auth/logout", methods=["POST"])
@@ -440,35 +445,63 @@ def sse_line(obj):
 
 # ── USAGE LIMITS (like ChatGPT / Claude: a rolling window, then "come back at …") ──
 import threading, time as _time
-LIMIT_USER  = int(os.environ.get("DAISY_LIMIT_USER", "40"))    # signed-in people: messages per window
-LIMIT_GUEST = int(os.environ.get("DAISY_LIMIT_GUEST", "12"))   # not signed in: messages per window
-LIMIT_HOURS = float(os.environ.get("DAISY_LIMIT_HOURS", "5"))
+LIMIT_USER  = int(os.environ.get("DAISY_LIMIT_USER", "10"))    # signed-in people: messages per window
+LIMIT_GUEST = int(os.environ.get("DAISY_LIMIT_GUEST", "5"))   # not signed in: messages per window
+LIMIT_HOURS = float(os.environ.get("DAISY_LIMIT_HOURS", "24"))
 _hits, _hits_lock = {}, threading.Lock()
 
-LIMIT_PAID = int(os.environ.get("DAISY_LIMIT_PAID", "250"))
-PAID_EMAILS = {e.strip().lower() for e in os.environ.get("DAISY_PAID_EMAILS", "").split(",") if e.strip()}
+PAID_EMAILS = {e.strip().lower() for e in os.environ.get("DAISY_PAID_EMAILS", "").split(",") if e.strip()}   # testing: these accounts are Pro
+PLUS_EMAILS = {e.strip().lower() for e in os.environ.get("DAISY_PLUS_EMAILS", "").split(",") if e.strip()}   # testing: these accounts are Plus
+DAY_S = 24 * 3600
 
-def is_paid_user():
-    """Until real billing exists, paid people are the emails listed in DAISY_PAID_EMAILS (comma separated)."""
+# Daily allowances per tier: guest / free / plus / pro.  Env names keep the old ones where they existed.
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, str(default)))
+    except Exception:
+        return default
+
+CAPS = {
+    "msg":  {"guest": LIMIT_GUEST, "free": LIMIT_USER, "plus": _env_int("DAISY_LIMIT_PLUS", 80), "pro": _env_int("DAISY_LIMIT_PAID", 200)},
+    "img":  {"guest": 1, "free": _env_int("DAISY_IMG_FREE", 2),  "plus": _env_int("DAISY_IMG_PLUS", 10),  "pro": _env_int("DAISY_IMG_PRO", 40)},     # photo / file uploads
+    "live": {"guest": 4, "free": _env_int("DAISY_LIVE_FREE", 8), "plus": _env_int("DAISY_LIVE_PLUS", 30), "pro": _env_int("DAISY_LIVE_PRO", 90)},    # live voice turns (about 3 / 10 / 30 minutes)
+    "look": {"guest": 1, "free": _env_int("DAISY_LOOK_FREE", 3), "plus": _env_int("DAISY_LOOK_PLUS", 15), "pro": _env_int("DAISY_LOOK_PRO", 40)},    # camera looks
+}
+PRO_SONNET_PER_DAY = _env_int("DAISY_PRO_SONNET", 20)     # Pro messages that use the Sonnet brain each day; after that Pro carries on with the fast brain
+MAX_TOKENS_BY_TIER = {"guest": 1000, "free": 1200, "plus": 1800, "pro": 2400}
+
+def user_tier():
+    """'guest', 'free', 'plus' or 'pro'. Plus and Pro come from a paid subscription (plus_until in the future) or the testing email lists."""
     uid = session.get("user_id")
     if not uid:
-        return False
-    row = db_fetchone("SELECT email, plus_until FROM users WHERE id=?", (uid,))
+        return "guest"
+    row = db_fetchone("SELECT email, plus_until, plan_tier FROM users WHERE id=?", (uid,))
     if not row:
-        return False
-    if PAID_EMAILS and (row["email"] or "").lower() in PAID_EMAILS:
-        return True
+        return "guest"
+    email = (row["email"] or "").lower()
+    if PAID_EMAILS and email in PAID_EMAILS:
+        return "pro"
+    if PLUS_EMAILS and email in PLUS_EMAILS:
+        return "plus"
     try:
-        return bool(row["plus_until"] and int(row["plus_until"]) > int(_time.time() * 1000))
+        if row["plus_until"] and int(row["plus_until"]) > int(_time.time() * 1000):
+            return "pro" if (row["plan_tier"] or "").lower() == "pro" else "plus"
     except Exception:
-        return False
+        pass
+    return "free"
+
+def is_paid_user():
+    return user_tier() in ("plus", "pro")
+
+def cap_for(kind):
+    return CAPS[kind][user_tier()]
 
 def _limit_who():
     uid = session.get("user_id")
     if uid:
-        return "u%s" % uid, (LIMIT_PAID if is_paid_user() else LIMIT_USER)
+        return "u%s" % uid, cap_for("msg")
     ip = (request.headers.get("X-Forwarded-For", "").split(",")[0].strip() or request.remote_addr or "?")
-    return "ip" + ip, LIMIT_GUEST
+    return "ip" + ip, CAPS["msg"]["guest"]
 
 def _db_hit(key, kind, cap, window_s):
     """Counts one hit in the database. Returns (allowed, resets_at_epoch)."""
@@ -513,15 +546,13 @@ def _mem_check_limit(key, cap):
     return True, cap, 0
 
 # ── LOOK (camera) limits: a small free taste, a big allowance on the paid tier ──
-LOOK_FREE = int(os.environ.get("DAISY_LOOK_FREE", "6"))
-LOOK_PAID = int(os.environ.get("DAISY_LOOK_PAID", "200"))
 _look_hits = {}
 
 def check_look():
     """Counts one camera look. Returns (allowed, cap, resets_at_epoch)."""
     key, _ = _limit_who()
-    cap = LOOK_PAID if is_paid_user() else LOOK_FREE
-    now = _time.time(); window = LIMIT_HOURS * 3600 * 4.8   # about a day
+    cap = cap_for("look")
+    now = _time.time(); window = DAY_S
     try:
         ok, reset = _db_hit(key, "look", cap, window)
         return ok, cap, reset
@@ -538,6 +569,22 @@ def check_look():
             for k in list(_look_hits)[:5000]:
                 _look_hits.pop(k, None)
     return True, cap, 0
+
+def check_day(kind):
+    """Counts one use of a daily allowance (kind: 'img' or 'live'). Returns (allowed, cap, resets_at_epoch)."""
+    key, _ = _limit_who()
+    cap = cap_for(kind)
+    try:
+        ok, reset = _db_hit(key, kind, cap, DAY_S)
+        return ok, cap, reset
+    except Exception as e:
+        print("day limit db fallback:", e)
+    return True, cap, 0
+
+def _limit_json(kind, cap, resets_at):
+    return jsonify({"error": kind, "limit": cap, "resets_at": int(resets_at),
+                    "signed_in": bool(session.get("user_id")),
+                    "plan": user_tier()}), 429
 
 # ── SAFETY (Google Play requires AI chat apps to block restricted content) ──
 _MINOR = r"(child|children|kid|kids|minor|minors|underage|under-age|schoolgirl|schoolboy|toddler|\b\d{1,2}[ -]?(?:year|yr)[ -]?old)"
@@ -569,10 +616,15 @@ if petal_api:
 def ask():
     data = request.get_json(silent=True) or {}
     question = (data.get("question") or "").strip()[:4000]
-    ok, cap, resets_at = check_limit()
-    if not ok:
-        return jsonify({"error": "limit", "limit": cap, "resets_at": int(resets_at),
-                        "signed_in": bool(session.get("user_id"))}), 429
+    live_early = bool(data.get("live"))
+    if live_early:
+        ok, cap, resets_at = check_day("live")
+        if not ok:
+            return _limit_json("live_limit", cap, resets_at)
+    else:
+        ok, cap, resets_at = check_limit()
+        if not ok:
+            return _limit_json("limit", cap, resets_at)
     history  = data.get("history") or []
     image    = data.get("image")
     document = data.get("document")
@@ -589,9 +641,28 @@ def ask():
     if look:
         lok, lcap, lreset = check_look()
         if not lok:
-            return jsonify({"error": "look_limit", "limit": lcap, "resets_at": int(lreset),
-                            "signed_in": bool(session.get("user_id"))}), 429
-    paid = is_paid_user()
+            return _limit_json("look_limit", lcap, lreset)
+    elif has_image or bool(document and document.get("data")):
+        iok, icap, ireset = check_day("img")
+        if not iok:
+            return _limit_json("image_limit", icap, ireset)
+    tier = user_tier()
+    paid = (tier == "pro")
+    # Brain by plan: Pro gets Sonnet (up to PRO_SONNET_PER_DAY messages a day, and always on live), everyone else the fast brain.
+    use_model = sonnet_brain.FAST_MODEL
+    if paid:
+        if live_hint:
+            use_model = sonnet_brain.MODEL
+        else:
+            try:
+                key_s, _ = _limit_who()
+                s_ok, _r = _db_hit(key_s, "sonnet", PRO_SONNET_PER_DAY, DAY_S)
+            except Exception as e:
+                print("sonnet count fallback:", e)
+                s_ok = True
+            if s_ok:
+                use_model = sonnet_brain.MODEL
+    answer_tokens = MAX_TOKENS_BY_TIER.get(tier, 1200)
 
     safe_reply = safety_reply(question)
 
@@ -625,10 +696,10 @@ def ask():
         if sonnet_brain.enabled() and sonnet_brain.budget_ok():
             got = []
             info = {"searches": 0, "sources": []}
-            can_search = (not live_hint) and (not look) and (not image) and (not (document and document.get("data"))) and search_allowed()
+            can_search = (not live_hint) and (not look) and (not image) and (not (document and document.get("data"))) and paid and search_allowed()
             try:
                 for piece in sonnet_brain.stream(question, history, instructions, memory, level,
-                                                 image, document, paid=paid, live=live_hint, look=look,
+                                                 image, document, paid=paid, live=live_hint, look=look, model=use_model, max_tokens=answer_tokens,
                                                  search=can_search, info=info, media=want_media, media_images=want_images, media_maps=want_maps):
                     got.append(piece)
                     yield sse_line({"event": "delta", "text": piece})
