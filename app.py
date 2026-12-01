@@ -182,7 +182,6 @@ def init_db():
         key TEXT, kind TEXT, ts_ms BIGINT
     );
     CREATE INDEX IF NOT EXISTS idx_usage_hits ON usage_hits (key, kind, ts_ms);
-    CREATE INDEX IF NOT EXISTS idx_sync_owner ON sync_chats (owner_id, server_ms);
     CREATE TABLE IF NOT EXISTS stats (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         words INTEGER DEFAULT 0, ingest_cycles INTEGER DEFAULT 0,
@@ -197,6 +196,10 @@ def init_db():
         conn.executescript(script)
     conn.execute("INSERT OR IGNORE INTO stats (id, words, ingest_cycles, log_tail) VALUES (1,0,0,'[]')")
     _add_col(conn, "sync_chats", "server_ms", "BIGINT DEFAULT 0")
+    try:
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sync_owner ON sync_chats (owner_id, server_ms)")
+    except Exception as e:
+        print("migration note: index", e)
     _add_col(conn, "users", "google_sub", "TEXT")
     _add_col(conn, "users", "plus_until", "BIGINT")   # Daisy Plus is active while this (ms since 1970) is in the future
     conn.commit()
