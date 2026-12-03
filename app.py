@@ -20,7 +20,7 @@ ENV VARS to set on your host (Render, etc.):
   DAISY_LIMIT_GUEST    = messages per window for guests (default 5)
   DAISY_LIMIT_HOURS    = the window in hours (default 24 = per day)
   DAISY_IMG_FREE/PLUS/PRO  = photo or file uploads per day (default 2 / 10 / 40)
-  DAISY_LIVE_FREE/PLUS/PRO = live voice turns per day (default 8 / 30 / 90)
+  DAISY_LIVE_MIN_FREE/PLUS/PRO = live voice minutes per day (default 3 / 10 / 20)
   ANTHROPIC_API_KEY    = your Anthropic key. Turns the big brain (Claude Sonnet) on. Leave it out and Daisy uses her own brain
   DAISY_MODEL          = claude-sonnet-5-5 (default)
   DAISY_DAILY_CALLS    = most big-brain answers per day for the whole server (default 3000), a spending safety
@@ -206,6 +206,8 @@ def init_db():
         conn.executescript(script)
     conn.execute("INSERT OR IGNORE INTO stats (id, words, ingest_cycles, log_tail) VALUES (1,0,0,'[]')")
     _add_col(conn, "sync_chats", "server_ms", "BIGINT DEFAULT 0")
+    _add_col(conn, "user_data", "settings", "TEXT DEFAULT ''")      # the person's settings (theme, voice, font...) follow the account
+    _add_col(conn, "user_data", "settings_ms", "BIGINT DEFAULT 0")
     try:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sync_owner ON sync_chats (owner_id, server_ms)")
     except Exception as e:
@@ -468,13 +470,18 @@ def _env_int(name, default):
     except Exception:
         return default
 
+LIVE_TURNS_PER_MIN = _env_int("DAISY_LIVE_TURNS_PER_MIN", 3)   # about 3 spoken turns a minute
 CAPS = {
     "msg":  {"guest": LIMIT_GUEST, "free": LIMIT_USER, "plus": _env_int("DAISY_LIMIT_PLUS", 80), "pro": _env_int("DAISY_LIMIT_PAID", 200)},
     "img":  {"guest": 1, "free": _env_int("DAISY_IMG_FREE", 2),  "plus": _env_int("DAISY_IMG_PLUS", 10),  "pro": _env_int("DAISY_IMG_PRO", 40)},     # photo / file uploads
-    "live": {"guest": 4, "free": _env_int("DAISY_LIVE_FREE", 8), "plus": _env_int("DAISY_LIVE_PLUS", 30), "pro": _env_int("DAISY_LIVE_PRO", 90)},    # live voice turns (about 3 / 10 / 30 minutes)
+    "live": {"guest": 4, "free": _env_int("DAISY_LIVE_MIN_FREE", 3) * LIVE_TURNS_PER_MIN, "plus": _env_int("DAISY_LIVE_MIN_PLUS", 10) * LIVE_TURNS_PER_MIN, "pro": _env_int("DAISY_LIVE_MIN_PRO", 20) * LIVE_TURNS_PER_MIN},    # live voice: set in MINUTES per day (3 / 10 / 20), counted as turns
     "look": {"guest": 1, "free": _env_int("DAISY_LOOK_FREE", 3), "plus": _env_int("DAISY_LOOK_PLUS", 15), "pro": _env_int("DAISY_LOOK_PRO", 40)},    # camera looks
 }
-PRO_SONNET_PER_DAY = _env_int("DAISY_PRO_SONNET", 20)     # Pro messages that use the Sonnet brain each day; after that Pro carries on with the fast brain
+PRO_SONNET_PER_DAY = _env_int("DAISY_PRO_SONNET", 10)
+PRO_LIVE_SONNET_PER_DAY = _env_int("DAISY_PRO_LIVE_SONNET", 15)   # Pro live turns a day on Sonnet; after that the fast brain (keeps cost safe)
+# Per-tier allowances for the premium features (0 = off). Change in Render env to open them to other plans later.
+PREMIUM_VOICE_PER_MONTH = {"guest": 0, "free": _env_int("DAISY_PVOICE_FREE", 0), "plus": _env_int("DAISY_PVOICE_PLUS", 0), "pro": _env_int("DAISY_PVOICE_PRO", 100)}
+CLOUD_DICTATION_MIN_PER_MONTH = {"guest": 0, "free": _env_int("DAISY_DICT_FREE", 0), "plus": _env_int("DAISY_DICT_PLUS", 0), "pro": _env_int("DAISY_DICT_PRO", 150)}     # Pro messages that use the Sonnet brain each day; after that Pro carries on with the fast brain
 MAX_TOKENS_BY_TIER = {"guest": 1000, "free": 1200, "plus": 1800, "pro": 2400}
 
 def user_tier():
@@ -768,7 +775,7 @@ def ask():
         lok, lcap, lreset = check_look()
         if not lok:
             return _limit_json("look_limit", lcap, lreset)
-    elif has_image or bool(document and document.get("data")):
+    elif (has_image and not data.get("reuse_photo")) or bool(document and document.get("data")):   # a kept photo reused for a follow-up is not a new upload
         iok, icap, ireset = check_day("img")
         if not iok:
             return _limit_json("image_limit", icap, ireset)
@@ -777,12 +784,10 @@ def ask():
     # Brain by plan: Pro gets Sonnet (up to PRO_SONNET_PER_DAY messages a day, and always on live), everyone else the fast brain.
     use_model = sonnet_brain.FAST_MODEL
     if paid:
-        if live_hint:
-            use_model = sonnet_brain.MODEL
-        else:
+        if True:
             try:
                 key_s, _ = _limit_who()
-                s_ok, _r = _db_hit(key_s, "sonnet", PRO_SONNET_PER_DAY, DAY_S)
+                s_ok, _r = _db_hit(key_s, "sonnet_live" if live_hint else "sonnet", PRO_LIVE_SONNET_PER_DAY if live_hint else PRO_SONNET_PER_DAY, DAY_S)
             except Exception as e:
                 print("sonnet count fallback:", e)
                 s_ok = True
@@ -886,12 +891,7 @@ import asyncio
 from functools import lru_cache
 
 DEFAULT_VOICE = os.environ.get("DAISY_VOICE", "en-US-EmmaNeural")
-VOICES = [
-    "en-US-AriaNeural", "en-US-JennyNeural", "en-US-AvaNeural", "en-US-EmmaNeural",
-    "en-US-MichelleNeural", "en-US-AnaNeural", "en-GB-MaisieNeural", "en-GB-SoniaNeural",
-    "en-GB-LibbyNeural", "en-AU-NatashaNeural", "en-KE-AsiliaNeural", "en-TZ-ImaniNeural",
-    "en-NG-EzinneNeural", "en-ZA-LeahNeural", "sw-KE-ZuriNeural", "sw-TZ-RehemaNeural",
-]
+VOICES = ["en-US-EmmaNeural"]   # Daisy has one voice: Emma
 
 def _num(v, lo, hi, default):
     try:
@@ -1371,6 +1371,7 @@ def sync_profile():
         return jsonify({
             "memory": (row["memory"] if row else "") or "", "memory_updated": int(row["memory_ms"] or 0) if row else 0,
             "avatar": (row["avatar"] if row else "") or "", "avatar_updated": int(row["avatar_ms"] or 0) if row else 0,
+            "settings": (row["settings"] if row else "") or "", "settings_updated": int(row["settings_ms"] or 0) if row else 0,
         })
     data = request.get_json(silent=True) or {}
     now = int(_time.time() * 1000)
@@ -1399,6 +1400,17 @@ def sync_profile():
         inc = min(inc, now + 60_000)
         if inc > int(row["avatar_ms"] or 0):
             db_execute("UPDATE user_data SET avatar=?, avatar_ms=? WHERE user_id=?", (av, inc, uid))
+    if "settings" in data:
+        st = data.get("settings") or ""
+        if not isinstance(st, str) or len(st) > 20_000:
+            return jsonify({"error": "Settings are too large."}), 413
+        try:
+            inc = int(data.get("settings_updated") or now)
+        except (TypeError, ValueError):
+            inc = now
+        inc = min(inc, now + 60_000)
+        if inc > int(row["settings_ms"] or 0):
+            db_execute("UPDATE user_data SET settings=?, settings_ms=? WHERE user_id=?", (st, inc, uid))
     return jsonify({"success": True})
 
 # ── ACCOUNT DELETION (Google Play requires this in the app AND on the web) ──
