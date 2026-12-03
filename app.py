@@ -580,9 +580,11 @@ def _play_get(token):
     try:
         r = sess.get(url, timeout=20)
     except Exception as e:
-        return None, "Could not reach Google Play (%s)." % e.__class__.__name__
+        return None, "TEMP: Could not reach Google Play (%s). Your payment is safe; Daisy will try again." % e.__class__.__name__
     if r.status_code != 200:
-        print("[billing] google said", r.status_code, r.text[:200])
+        print("[billing] google said", r.status_code, r.text[:600])
+        if r.status_code in (401, 403, 429) or r.status_code >= 500:
+            return None, "TEMP: Google is still getting things ready. Your payment is safe and Daisy will confirm it in a little while."
         return None, "Google Play did not accept that purchase."
     return r.json(), None
 
@@ -651,7 +653,10 @@ def billing_verify():
     if not token or len(token) > 2000:
         return jsonify({"ok": False, "error": "Missing purchase."}), 400
     ok, tier, err = _verify_token(uid, token, data.get("product_id"))
-    code = 200 if ok else (409 if err and "another" in err else 402)
+    temp = bool(err and err.startswith("TEMP: "))
+    if temp:
+        err = err[6:]
+    code = 200 if ok else (503 if temp else (409 if err and "another" in err else 402))
     return jsonify({"ok": ok, "plan": tier, "error": err}), code
 
 def billing_refresh(uid):
