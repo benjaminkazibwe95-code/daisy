@@ -650,6 +650,20 @@ def _verify_token(uid, token, claimed_product=None):
     best = _apply_purchases(uid)
     return ok, best, (None if ok else "That subscription is not active.")
 
+@app.route("/api/crash", methods=["POST"])
+def api_crash():
+    """The Android app reports why it closed (stack trace only, no chats). Shown in the Render logs."""
+    try:
+        key, _ = _limit_who()
+        ok, _r = _db_hit(key, "crash", 20, DAY_S)
+    except Exception:
+        ok = True
+    if ok:
+        text = str((request.get_json(silent=True) or {}).get("report") or "")[:7000]
+        print("[crash-report] " + text.replace("\n", " | ")[:6000])
+    return jsonify({"ok": True})
+
+
 @app.route("/api/billing/verify", methods=["POST"])
 def billing_verify():
     uid = session.get("user_id")
@@ -702,6 +716,11 @@ def check_look():
             for k in list(_look_hits)[:5000]:
                 _look_hits.pop(k, None)
     return True, cap, 0
+
+def _has_doc(document):
+    if isinstance(document, list):
+        return any(isinstance(d, dict) and d.get("data") for d in document)
+    return bool(document and document.get("data"))
 
 def check_day(kind):
     """Counts one use of a daily allowance (kind: 'img' or 'live'). Returns (allowed, cap, resets_at_epoch)."""
@@ -761,24 +780,37 @@ def ask():
     history  = data.get("history") or []
     image    = data.get("image")
     document = data.get("document")
+    # Several files in one message: {"attachments": [{"kind": "image"|"file", "data": base64, "media_type": ..., "name": ...}, ...]}
+    atts = data.get("attachments")
+    if isinstance(atts, list) and atts:
+        atts = atts[:6]
+        if sum(len((a or {}).get("data") or "") for a in atts) > 28_000_000:
+            return jsonify({"error": "Those files are too big together. Please send fewer or smaller files."}), 413
+        imgs = [a for a in atts if isinstance(a, dict) and a.get("data") and (a.get("kind") == "image" or str(a.get("media_type") or "").startswith("image/"))]
+        docs = [a for a in atts if isinstance(a, dict) and a.get("data") and a not in imgs]
+        image = imgs or None
+        document = docs or None
     level    = (data.get("level") or "general").strip().lower()
     instructions = data.get("instructions") or ""
     memory   = data.get("memory") or []
-    has_image = bool(image and image.get("data"))
+    has_image = bool(image) and (bool(image) if isinstance(image, list) else bool(image.get("data")))
     model    = (data.get("model") or "").strip().lower()
     live_hint = bool(data.get("live"))
     want_media = bool(data.get("media"))     # the web page and the Android app can show videos and maps inside answers
     want_images = MEDIA_IMAGES_ON and data.get("images", True) is not False     # the Android app sends images:false
     want_maps = data.get("maps", True) is not False                              # ...and maps:false (it opens the route on the phone instead)
-    look = bool(data.get("look")) and bool(data.get("image"))
+    look = bool(data.get("look")) and bool(data.get("image")) and not isinstance(image, list)
     if look:
         lok, lcap, lreset = check_look()
         if not lok:
             return _limit_json("look_limit", lcap, lreset)
-    elif (has_image and not data.get("reuse_photo")) or bool(document and document.get("data")):   # a kept photo reused for a follow-up is not a new upload
-        iok, icap, ireset = check_day("img")
-        if not iok:
-            return _limit_json("image_limit", icap, ireset)
+    elif (has_image and not data.get("reuse_photo")) or _has_doc(document):   # a kept photo reused for a follow-up is not a new upload
+        n_new = (len(image) if isinstance(image, list) else (1 if has_image and not data.get("reuse_photo") else 0)) + \
+                (len(document) if isinstance(document, list) else (1 if _has_doc(document) else 0))
+        for _i in range(max(1, n_new)):           # every photo or file counts toward the daily allowance
+            iok, icap, ireset = check_day("img")
+            if not iok:
+                return _limit_json("image_limit", icap, ireset)
     tier = user_tier()
     paid = (tier == "pro")
     # Brain by plan: Pro gets Sonnet (up to PRO_SONNET_PER_DAY messages a day, and always on live), everyone else the fast brain.
@@ -827,7 +859,7 @@ def ask():
         if sonnet_brain.enabled() and sonnet_brain.budget_ok():
             got = []
             info = {"searches": 0, "sources": []}
-            can_search = (not live_hint) and (not look) and (not image) and (not (document and document.get("data"))) and paid and search_allowed()
+            can_search = (not live_hint) and (not look) and (not image) and (not _has_doc(document)) and paid and search_allowed()
             try:
                 for piece in sonnet_brain.stream(question, history, instructions, memory, level,
                                                  image, document, paid=paid, live=live_hint, look=look, model=use_model, max_tokens=answer_tokens,
@@ -849,7 +881,7 @@ def ask():
                 return
             # fell through: brain unavailable, use Daisy's own brain below
 
-        if document and document.get("data"):
+        if _has_doc(document):
             yield sse_line({"event": "final", "answer": "I can read documents once my full brain is switched on. Please try again a little later.",
                             "source": "none", "sources": [], "used_web_search": False, "memory_fact": None})
             return

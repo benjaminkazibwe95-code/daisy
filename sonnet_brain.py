@@ -177,6 +177,11 @@ def system_prompt(instructions, memory, level, live, look=False, search=False, m
     "```\n"
     "direction is down or right. Keep labels short (under 28 characters) and use at most 12 nodes.",
 
+    "CARDS: For a study or lesson plan, a step-by-step plan, or when the person wants to be tested, add a card as a fenced block with the language card and compact JSON. "
+    "Plan card:\n```card\n{\"type\":\"plan\",\"title\":\"60-minute learning plan\",\"tag\":\"Beginner level\",\"items\":[{\"title\":\"0-10 minutes: Foundations\",\"text\":\"What differentiation actually means.\"}]}\n```\n"
+    "Quiz card (answer is the 0-based number of the correct option, why is one short sentence):\n```card\n{\"type\":\"quiz\",\"title\":\"Your first calculus test\",\"questions\":[{\"q\":\"Differentiate y = 5x^3.\",\"options\":[\"15x^2\",\"5x^2\",\"15x^4\",\"3x^2\"],\"answer\":0,\"why\":\"Bring the power down and reduce it by one.\"}]}\n```\n"
+    "Plan: 3 to 8 items. Quiz: 2 to 6 questions, 2 to 4 options each, with the correct answer really correct. Say a short friendly line outside the block. Do not use cards in live voice.",
+
     "TODAY: it is " + time.strftime("%A %d %B %Y, %H:%M", time.gmtime(time.time() + 3 * 3600)) + " in Uganda (East Africa Time). Use it to work out dates like 'tomorrow' or 'this Friday'.",
 
     "PHONE ACTIONS: Only when the person clearly asks you to do something on their phone, end your reply with hidden tags, each on its own line (use several tags when they ask for several things, for example three alarms, at most 5), and say what you are doing in words. Tags: "
@@ -262,34 +267,51 @@ def _zip_text(raw, limit=60000):
     return "\n".join(out)
 
 
+def _doc_block(document):
+    """One attached file -> a content block, or (None, error)."""
+    mt = (document.get("media_type") or "").lower()
+    name = (document.get("name") or "document")[:80]
+    data = document["data"]
+    if len(data) > 15_000_000:
+        return None, "That file is too big for me. Please send files under about 10 MB each."
+    if mt == "application/pdf" or name.lower().endswith(".pdf"):
+        return {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data}}, None
+    try:
+        raw = base64.b64decode(data)
+    except Exception:
+        return None, "I couldn't open that file."
+    if name.lower().endswith(".docx") or "wordprocessingml" in mt:
+        text = _docx_text(raw)
+    elif name.lower().endswith(".zip") or "zip" in mt:
+        text = _zip_text(raw)
+    else:
+        text = raw.decode("utf-8", "ignore")
+    if not text.strip():
+        return None, "I couldn't read any text in '%s'. I can read PDFs, Word (.docx) files, text and code files, zips and photos." % name
+    return {"type": "text", "text": "Attached file '%s':\n\n%s" % (name, text[:40000])}, None
+
+
 def user_content(question, image, document):
-    """Builds the content blocks for the latest user turn. Returns (blocks, error_message_or_None)."""
+    """Builds the content blocks for the latest user turn. image and document can each be one item or a list.
+    Returns (blocks, error_message_or_None)."""
     blocks = []
-    if image and image.get("data"):
-        blocks.append({"type": "image", "source": {"type": "base64",
-                       "media_type": image.get("media_type") or "image/jpeg", "data": image["data"]}})
-    if document and document.get("data"):
-        mt = (document.get("media_type") or "").lower()
-        name = (document.get("name") or "document")[:80]
-        data = document["data"]
-        if len(data) > 15_000_000:
-            return None, "That file is too big for me. Please send one under about 10 MB."
-        if mt == "application/pdf" or name.lower().endswith(".pdf"):
-            blocks.append({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data}})
-        else:
-            try:
-                raw = base64.b64decode(data)
-            except Exception:
-                return None, "I couldn't open that file."
-            if name.lower().endswith(".docx") or "wordprocessingml" in mt:
-                text = _docx_text(raw)
-            elif name.lower().endswith(".zip") or "zip" in mt:
-                text = _zip_text(raw)
-            else:
-                text = raw.decode("utf-8", "ignore")
-            if not text.strip():
-                return None, "I couldn't read any text in that file. I can read PDFs, Word (.docx) files, text and code files, zips and photos."
-            blocks.append({"type": "text", "text": "Attached file '%s':\n\n%s" % (name, text[:60000])})
+    images = image if isinstance(image, list) else ([image] if image else [])
+    docs = document if isinstance(document, list) else ([document] if document else [])
+    for im in images[:6]:
+        if im and im.get("data"):
+            blocks.append({"type": "image", "source": {"type": "base64",
+                           "media_type": im.get("media_type") or "image/jpeg", "data": im["data"]}})
+    total_text = 0
+    for dc in docs[:6]:
+        if dc and dc.get("data"):
+            blk, err = _doc_block(dc)
+            if err:
+                return None, err
+            if blk["type"] == "text":
+                total_text += len(blk["text"])
+                if total_text > 120000:
+                    return None, "Those files are too long to read together. Please send fewer at once."
+            blocks.append(blk)
     blocks.append({"type": "text", "text": question or "Please look at what I sent."})
     return blocks, None
 
