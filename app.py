@@ -18,7 +18,7 @@ ENV VARS to set on your host (Render, etc.):
                           https://YOUR-SITE/console?key=ADMIN_KEY   (without it the console is locked)
   DAISY_LIMIT_USER     = messages per window for signed-in free people (default 10)
   DAISY_LIMIT_GUEST    = messages per window for guests (default 5)
-  DAISY_LIMIT_HOURS    = the window in hours (default 24 = per day)
+  DAISY_LIMIT_HOURS    = the window in hours (default 5, like Claude's sessions; set DAISY_WINDOW_HOURS to change every allowance)
   DAISY_IMG_FREE/PLUS/PRO  = photo or file uploads per day (default 2 / 10 / 40)
   DAISY_LIVE_MIN_FREE/PLUS/PRO = live voice minutes per day (default 3 / 10 / 20)
   ANTHROPIC_API_KEY    = your Anthropic key. Turns the big brain (Claude Sonnet) on. Leave it out and Daisy uses her own brain
@@ -30,7 +30,7 @@ ENV VARS to set on your host (Render, etc.):
   GOOGLE_PLAY_SERVICE_ACCOUNT = the whole JSON key of the Google Cloud service account that may read Play subscriptions (Render > Environment)
   PLAY_PACKAGE         = com.trustedbiz.daisy (default)
   DAISY_PRO_SONNET     = Pro messages per day on Sonnet before Pro carries on with the fast brain (default 20)
-  DAISY_LOOK_FREE/PLUS/PRO = camera looks per day (default 3 / 15 / 40)
+  DAISY_LOOK_FREE/PLUS/PRO = camera looks per window (default 6 / 40 / 100)
   DAISY_LIMIT_PLUS / DAISY_LIMIT_PAID = messages per day for Plus (80) / Pro (200)
   DATABASE_URL         = your free Neon Postgres link. This is what keeps accounts permanently.
   DAISY_DB_PATH        = /var/data/daisy.db   (a Render persistent disk, so accounts survive restarts)
@@ -456,12 +456,13 @@ def sse_line(obj):
 import threading, time as _time
 LIMIT_USER  = int(os.environ.get("DAISY_LIMIT_USER", "10"))    # signed-in people: messages per window
 LIMIT_GUEST = int(os.environ.get("DAISY_LIMIT_GUEST", "5"))   # not signed in: messages per window
-LIMIT_HOURS = float(os.environ.get("DAISY_LIMIT_HOURS", "24"))
+LIMIT_HOURS = float(os.environ.get("DAISY_LIMIT_HOURS", os.environ.get("DAISY_WINDOW_HOURS", "5")))
 _hits, _hits_lock = {}, threading.Lock()
 
 PAID_EMAILS = {e.strip().lower() for e in os.environ.get("DAISY_PAID_EMAILS", "").split(",") if e.strip()}   # testing: these accounts are Pro
 PLUS_EMAILS = {e.strip().lower() for e in os.environ.get("DAISY_PLUS_EMAILS", "").split(",") if e.strip()}   # testing: these accounts are Plus
-DAY_S = 24 * 3600
+WINDOW_HOURS = float(os.environ.get("DAISY_WINDOW_HOURS", "5"))   # limits renew in rolling windows like Claude (default 5 hours)
+DAY_S = int(WINDOW_HOURS * 3600)   # name kept: every allowance uses this window
 
 # Daily allowances per tier: guest / free / plus / pro.  Env names keep the old ones where they existed.
 def _env_int(name, default):
@@ -475,7 +476,7 @@ CAPS = {
     "msg":  {"guest": LIMIT_GUEST, "free": LIMIT_USER, "plus": _env_int("DAISY_LIMIT_PLUS", 80), "pro": _env_int("DAISY_LIMIT_PAID", 200)},
     "img":  {"guest": 1, "free": _env_int("DAISY_IMG_FREE", 2),  "plus": _env_int("DAISY_IMG_PLUS", 10),  "pro": _env_int("DAISY_IMG_PRO", 40)},     # photo / file uploads
     "live": {"guest": 4, "free": _env_int("DAISY_LIVE_MIN_FREE", 3) * LIVE_TURNS_PER_MIN, "plus": _env_int("DAISY_LIVE_MIN_PLUS", 10) * LIVE_TURNS_PER_MIN, "pro": _env_int("DAISY_LIVE_MIN_PRO", 20) * LIVE_TURNS_PER_MIN},    # live voice: set in MINUTES per day (3 / 10 / 20), counted as turns
-    "look": {"guest": 1, "free": _env_int("DAISY_LOOK_FREE", 3), "plus": _env_int("DAISY_LOOK_PLUS", 15), "pro": _env_int("DAISY_LOOK_PRO", 40)},    # camera looks
+    "look": {"guest": 1, "free": _env_int("DAISY_LOOK_FREE", 6), "plus": _env_int("DAISY_LOOK_PLUS", 40), "pro": _env_int("DAISY_LOOK_PRO", 100)},    # camera looks
 }
 PRO_SONNET_PER_DAY = _env_int("DAISY_PRO_SONNET", 10)
 PRO_LIVE_SONNET_PER_DAY = _env_int("DAISY_PRO_LIVE_SONNET", 15)   # Pro live turns a day on Sonnet; after that the fast brain (keeps cost safe)
@@ -773,6 +774,8 @@ def ask():
         ok, cap, resets_at = check_day("live")
         if not ok:
             return _limit_json("live_limit", cap, resets_at)
+    elif data.get("auto_look"):
+        pass          # Daisy commenting on a changed scene in Look: counts as a look only, never as one of the person's messages
     else:
         ok, cap, resets_at = check_limit()
         if not ok:
@@ -799,7 +802,7 @@ def ask():
     want_media = bool(data.get("media"))     # the web page and the Android app can show videos and maps inside answers
     want_images = MEDIA_IMAGES_ON and data.get("images", True) is not False     # the Android app sends images:false
     want_maps = data.get("maps", True) is not False                              # ...and maps:false (it opens the route on the phone instead)
-    look = bool(data.get("look")) and bool(data.get("image")) and not isinstance(image, list)
+    look = bool(data.get("look")) and has_image     # Look frames now arrive inside "attachments", so image may be a list
     if look:
         lok, lcap, lreset = check_look()
         if not lok:
