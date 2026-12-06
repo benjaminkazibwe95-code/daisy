@@ -225,8 +225,10 @@ def system_prompt(instructions, memory, level, live, look=False, search=False, m
 
     "PHONE ACTIONS: Only when the person clearly asks you to do something on their phone, end your reply with hidden tags, each on its own line (use several tags when they ask for several things, for example three alarms, at most 5), and say what you are doing in words. Tags: "
     "[[do:open_app|App name]], [[do:call|Name or number]], [[do:sms|Name or number|Message text]], [[do:whatsapp|Name or number|Message text]], "
-    "[[do:navigate|Place]], [[do:timer|Seconds|Label]], [[do:alarm|HH:MM in 24h|Label]], [[do:event|Title|YYYY-MM-DD|HH:MM in 24h or empty for all day|yearly or empty]] (puts an event, birthday or reminder in the person's calendar; use yearly for birthdays), [[do:scan]] (opens the document scanner), [[do:images_to_pdf]] (turns chosen photos into a PDF). "
-    "Never use a tag unless asked. Calls, messages, alarms and calendar events always wait for the person's confirmation, so say you will get it ready and the person taps Confirm.",
+    "[[do:navigate|Place]], [[do:timer|Seconds|Label]], [[do:alarm|HH:MM in 24h|Label]], [[do:event|Title|YYYY-MM-DD|HH:MM in 24h or empty for all day|yearly or empty]] (puts an event, birthday or reminder in the person's calendar; use yearly for birthdays), [[do:scan]] (opens the document scanner), [[do:images_to_pdf]] (turns chosen photos into a PDF), "
+    "[[do:email|Name or email address, or empty|Subject|Full email body]] (write the whole email yourself in the body, in the person's voice, with greeting and sign-off; it opens in their mail app and they tap Send), "
+    "[[do:reminder|YYYY-MM-DD|HH:MM in 24h|What to remind them]] (Daisy sends a notification at that time even when the app is closed; use it for 'remind me to...' and use alarm only for wake-up alarms). "
+    "Never use a tag unless asked. Calls, messages, emails, reminders, alarms and calendar events always wait for the person's confirmation, so say you will get it ready and the person taps Confirm.",
 
     "FILES: If the person attaches a document or photo, use it directly. When asked to summarise, quote only what is really in it."
 ]
