@@ -672,6 +672,34 @@ def api_checkin():
     return jsonify({"text": t})
 
 
+def _db_peek(key, kind, window_s):
+    """How many hits are in the window right now, and when the oldest one expires. Counts nothing."""
+    now = int(_time.time() * 1000)
+    start = now - int(window_s * 1000)
+    conn = get_db()
+    try:
+        rows = conn.execute("SELECT ts_ms FROM usage_hits WHERE key=? AND kind=? AND ts_ms>? ORDER BY ts_ms", (key, kind, start)).fetchall()
+        return len(rows), (int(rows[0]["ts_ms"]) / 1000.0 + window_s if rows else 0)
+    finally:
+        conn.close()
+
+@app.route("/api/usage")
+def api_usage():
+    """What the person has used in this window, for the usage bars in the app. Read only."""
+    key, _ = _limit_who()
+    out = []
+    spec = [("msg", "Messages", LIMIT_HOURS * 3600, 1), ("img", "Photos and files", DAY_S, 1),
+            ("live", "Live voice (minutes)", DAY_S, LIVE_TURNS_PER_MIN), ("look", "Camera looks", DAY_S, 1)]
+    for kind, label, win, div in spec:
+        try:
+            used, reset = _db_peek(key, kind, win)
+        except Exception:
+            used, reset = 0, 0
+        cap = cap_for(kind)
+        out.append({"kind": kind, "label": label, "used": int(round(used / float(div))), "cap": int(round(cap / float(div))), "resets_at": int(reset)})
+    return jsonify({"tier": user_tier(), "window_hours": WINDOW_HOURS, "items": out})
+
+
 @app.route("/api/crash", methods=["POST"])
 def api_crash():
     """The Android app reports why it closed (stack trace only, no chats). Shown in the Render logs."""
