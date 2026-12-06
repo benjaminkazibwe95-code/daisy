@@ -438,6 +438,35 @@ def stream(question, history, instructions, memory, level, image, document, paid
 TITLE_MODEL = os.environ.get("DAISY_TITLE_MODEL", "claude-haiku-5-5")
 
 
+def make_checkin(name, memory, instructions, last_user, hour, away_hours, first):
+    """One short, human check-in text from Daisy, in the person's own language and style. Returns "" on any problem so the app uses its own line."""
+    if not os.environ.get("ANTHROPIC_API_KEY") or not budget_ok():
+        return ""
+    facts = "; ".join(str(m)[:200] for m in (memory or [])[:20])
+    sys_txt = (
+        "You are Daisy, texting a friend you know well. Write ONE short message (under 25 words) that checks in on them. "
+        "Sound like a real person messaging on the phone, not an assistant. Use the language and slang the person uses (English, Luganda or a mix, 'bro', 'eh'), "
+        "and match their energy. If you know something about them (below), use it naturally in one small touch, like asking if they ate, how the exam or the shop went, or reminding them of something they said; never list facts. "
+        "Fit the time of day. Ask at most one thing. No 'I hope you are well', no 'as an AI', no 'how can I assist', no quotes, no hashtags; an emoji only if they use them. "
+        "No swearing, no cruelty and nothing romantic. Reply with the message text only."
+    )
+    if first:
+        sys_txt += " This is the very first one: end with a tiny line saying they can turn check-ins off in Settings."
+    user_txt = "Their name: %s\nLocal time: %s\nHours since they last used Daisy: %s\nWhat they last wrote to Daisy: %s\nThings Daisy knows about them: %s\nHow they asked Daisy to talk to them: %s" % (
+        (name or "")[:40], hour, away_hours, (last_user or "nothing yet")[:300], facts or "nothing yet", (instructions or "")[:300])
+    body = {"model": TITLE_MODEL, "max_tokens": 90, "system": sys_txt, "messages": [{"role": "user", "content": user_txt}]}
+    headers = {"x-api-key": os.environ.get("ANTHROPIC_API_KEY", ""), "anthropic-version": "2023-06-01", "content-type": "application/json"}
+    try:
+        r = requests.post(API_URL, headers=headers, data=json.dumps(body), timeout=(5, 15))
+        if r.status_code != 200:
+            return ""
+        t = "".join(b.get("text", "") for b in (r.json().get("content") or []) if b.get("type") == "text")
+    except Exception:
+        return ""
+    t = re.sub(r"\s+", " ", t).strip().strip('"')
+    return t[:220] if len(t) >= 3 else ""
+
+
 def make_title(question, answer):
     """A short human title (3-6 words) for a chat. Returns "" on any problem so the app keeps its own fallback."""
     if not os.environ.get("ANTHROPIC_API_KEY") or not budget_ok():

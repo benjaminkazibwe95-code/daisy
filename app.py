@@ -651,6 +651,27 @@ def _verify_token(uid, token, claimed_product=None):
     best = _apply_purchases(uid)
     return ok, best, (None if ok else "That subscription is not active.")
 
+@app.route("/api/checkin", methods=["POST"])
+@login_required
+def api_checkin():
+    """A friendly check-in text for the phone's notification. Small model, a few a day per person, never counted as their messages."""
+    uid = session["user_id"]
+    tier = user_tier()
+    cap = _env_int("DAISY_CHECKINS_FREE", 3) if tier == "free" else _env_int("DAISY_CHECKINS_PAID", 8)
+    ok, _r = _db_hit("u%s" % uid, "checkin", cap, 24 * 3600)
+    if not ok:
+        return jsonify({"text": ""})
+    d = request.get_json(silent=True) or {}
+    mem = d.get("memory") if isinstance(d.get("memory"), list) else []
+    try:
+        t = sonnet_brain.make_checkin(d.get("name"), mem, d.get("instructions"), d.get("last"), str(d.get("hour") or "")[:20],
+                                      str(d.get("away") or "")[:10], bool(d.get("first")))
+    except Exception as e:
+        print("[checkin]", e)
+        t = ""
+    return jsonify({"text": t})
+
+
 @app.route("/api/crash", methods=["POST"])
 def api_crash():
     """The Android app reports why it closed (stack trace only, no chats). Shown in the Render logs."""
