@@ -19,7 +19,7 @@ ENV VARS to set on your host (Render, etc.):
   DAISY_LIMIT_USER     = messages per window for signed-in free people (default 10)
   DAISY_LIMIT_GUEST    = messages per window for guests (default 5)
   DAISY_LIMIT_HOURS    = the window in hours (default 5, like Claude's sessions; set DAISY_WINDOW_HOURS to change every allowance)
-  DAISY_IMG_FREE/PLUS/PRO  = photo or file uploads per day (default 2 / 10 / 40)
+  DAISY_IMG_FREE/PLUS/PRO  = photo or file uploads per day (default 8 / 30 / 80)
   DAISY_LIVE_MIN_FREE/PLUS/PRO = live voice minutes per day (default 3 / 10 / 20)
   ANTHROPIC_API_KEY    = your Anthropic key. Turns the big brain (Claude Sonnet) on. Leave it out and Daisy uses her own brain
   DAISY_MODEL          = claude-sonnet-5-5 (default)
@@ -474,7 +474,7 @@ def _env_int(name, default):
 LIVE_TURNS_PER_MIN = _env_int("DAISY_LIVE_TURNS_PER_MIN", 3)   # about 3 spoken turns a minute
 CAPS = {
     "msg":  {"guest": LIMIT_GUEST, "free": LIMIT_USER, "plus": _env_int("DAISY_LIMIT_PLUS", 80), "pro": _env_int("DAISY_LIMIT_PAID", 200)},
-    "img":  {"guest": 1, "free": _env_int("DAISY_IMG_FREE", 2),  "plus": _env_int("DAISY_IMG_PLUS", 10),  "pro": _env_int("DAISY_IMG_PRO", 40)},     # photo / file uploads
+    "img":  {"guest": 2, "free": _env_int("DAISY_IMG_FREE", 8),  "plus": _env_int("DAISY_IMG_PLUS", 30),  "pro": _env_int("DAISY_IMG_PRO", 80)},     # photo / file uploads
     "live": {"guest": 4, "free": _env_int("DAISY_LIVE_MIN_FREE", 3) * LIVE_TURNS_PER_MIN, "plus": _env_int("DAISY_LIVE_MIN_PLUS", 10) * LIVE_TURNS_PER_MIN, "pro": _env_int("DAISY_LIVE_MIN_PRO", 20) * LIVE_TURNS_PER_MIN},    # live voice: set in MINUTES per day (3 / 10 / 20), counted as turns
     "look": {"guest": 1, "free": _env_int("DAISY_LOOK_FREE", 6), "plus": _env_int("DAISY_LOOK_PLUS", 40), "pro": _env_int("DAISY_LOOK_PRO", 100)},    # camera looks
 }
@@ -518,17 +518,18 @@ def _limit_who():
     ip = (request.headers.get("X-Forwarded-For", "").split(",")[0].strip() or request.remote_addr or "?")
     return "ip" + ip, CAPS["msg"]["guest"]
 
-def _db_hit(key, kind, cap, window_s):
-    """Counts one hit in the database. Returns (allowed, resets_at_epoch)."""
+def _db_hit(key, kind, cap, window_s, n=1):
+    """Counts n hits in the database, all or nothing. Returns (allowed, resets_at_epoch)."""
     now = int(_time.time() * 1000)
     start = now - int(window_s * 1000)
     conn = get_db()
     try:
         rows = conn.execute("SELECT ts_ms FROM usage_hits WHERE key=? AND kind=? AND ts_ms>? ORDER BY ts_ms",
                             (key, kind, start)).fetchall()
-        if len(rows) >= cap:
-            return False, int(rows[0]["ts_ms"]) / 1000.0 + window_s
-        conn.execute("INSERT INTO usage_hits (key, kind, ts_ms) VALUES (?,?,?)", (key, kind, now))
+        if len(rows) + n > cap:
+            return False, (int(rows[0]["ts_ms"]) / 1000.0 + window_s) if rows else (now / 1000.0 + window_s)
+        for _k in range(n):
+            conn.execute("INSERT INTO usage_hits (key, kind, ts_ms) VALUES (?,?,?)", (key, kind, now))
         if secrets.randbelow(50) == 0:   # tidy old rows now and then
             conn.execute("DELETE FROM usage_hits WHERE ts_ms<?", (now - 3 * 86400 * 1000,))
         conn.commit()
@@ -772,12 +773,12 @@ def _has_doc(document):
         return any(isinstance(d, dict) and d.get("data") for d in document)
     return bool(document and document.get("data"))
 
-def check_day(kind):
+def check_day(kind, n=1):
     """Counts one use of a daily allowance (kind: 'img' or 'live'). Returns (allowed, cap, resets_at_epoch)."""
     key, _ = _limit_who()
     cap = cap_for(kind)
     try:
-        ok, reset = _db_hit(key, kind, cap, DAY_S)
+        ok, reset = _db_hit(key, kind, cap, DAY_S, n)
         return ok, cap, reset
     except Exception as e:
         print("day limit db fallback:", e)
@@ -859,10 +860,9 @@ def ask():
     elif (has_image and not data.get("reuse_photo")) or _has_doc(document):   # a kept photo reused for a follow-up is not a new upload
         n_new = (len(image) if isinstance(image, list) else (1 if has_image and not data.get("reuse_photo") else 0)) + \
                 (len(document) if isinstance(document, list) else (1 if _has_doc(document) else 0))
-        for _i in range(max(1, n_new)):           # every photo or file counts toward the daily allowance
-            iok, icap, ireset = check_day("img")
-            if not iok:
-                return _limit_json("image_limit", icap, ireset)
+        iok, icap, ireset = check_day("img", max(1, n_new))     # every photo or file counts, all or nothing: a blocked message uses up nothing
+        if not iok:
+            return _limit_json("image_limit", icap, ireset)
     tier = user_tier()
     paid = (tier == "pro")
     # Brain by plan: Pro gets Sonnet (up to PRO_SONNET_PER_DAY messages a day, and always on live), everyone else the fast brain.
