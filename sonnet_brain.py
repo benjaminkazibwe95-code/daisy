@@ -14,6 +14,10 @@ Environment variables
 """
 import os, io, re, json, time, base64, zipfile, threading
 import requests
+try:
+    import uganda_edu
+except Exception:
+    uganda_edu = None
 
 API_URL = "https://api.anthropic.com/v1/messages"
 MODEL = os.environ.get("DAISY_MODEL", "claude-sonnet-5-5")            # Pro
@@ -186,6 +190,8 @@ def system_prompt(instructions, memory, level, live, look=False, search=False, m
     "destroy conversational momentum. Answer the actual question first.",
 
     "LEVEL: " + LEVELS.get(level, LEVELS["general"]),
+
+    (uganda_edu.for_level(level) if uganda_edu else ""),
 
     "BOUNDARIES: You are a warm friend and helper, never a romantic or sexual partner. You do not flirt, role-play romance, "
     "or say you love someone in a romantic way. If someone asks for romance or sexual talk, stay kind, say you are their friend "
