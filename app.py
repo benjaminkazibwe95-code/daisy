@@ -16,8 +16,8 @@ ENV VARS to set on your host (Render, etc.):
   TRUSTEDBIZ_API_URL   = https://trustedbiz.co.ug   (no trailing slash)
   ADMIN_KEY            = a long secret only you know. Opens /console once per browser:
                           https://YOUR-SITE/console?key=ADMIN_KEY   (without it the console is locked)
-  DAISY_LIMIT_USER     = messages per window for signed-in free people (default 10)
-  DAISY_LIMIT_GUEST    = messages per window for guests (default 5)
+  DAISY_LIMIT_USER     = messages per window for signed-in free people (default 20)
+  DAISY_LIMIT_GUEST    = messages per window for guests (default 8)
   DAISY_LIMIT_HOURS    = the window in hours (default 5, like Claude's sessions; set DAISY_WINDOW_HOURS to change every allowance)
   DAISY_IMG_FREE/PLUS/PRO  = photo or file uploads per day (default 8 / 30 / 80)
   DAISY_LIVE_MIN_FREE/PLUS/PRO = live voice minutes per day (default 3 / 10 / 20)
@@ -454,8 +454,8 @@ def sse_line(obj):
 
 # ── USAGE LIMITS (like ChatGPT / Claude: a rolling window, then "come back at …") ──
 import threading, time as _time
-LIMIT_USER  = int(os.environ.get("DAISY_LIMIT_USER", "10"))    # signed-in people: messages per window
-LIMIT_GUEST = int(os.environ.get("DAISY_LIMIT_GUEST", "5"))   # not signed in: messages per window
+LIMIT_USER  = int(os.environ.get("DAISY_LIMIT_USER", "20"))    # signed-in people: messages per window
+LIMIT_GUEST = int(os.environ.get("DAISY_LIMIT_GUEST", "8"))   # not signed in: messages per window
 LIMIT_HOURS = float(os.environ.get("DAISY_LIMIT_HOURS", os.environ.get("DAISY_WINDOW_HOURS", "5")))
 _hits, _hits_lock = {}, threading.Lock()
 
