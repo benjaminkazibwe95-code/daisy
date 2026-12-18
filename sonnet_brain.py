@@ -218,7 +218,7 @@ def system_prompt(instructions, memory, level, live, look=False, search=False, m
 
     "FORMATTING: Write in clean Markdown (short paragraphs, lists and tables when they help). Do not use emojis unless "
     "the person does, or unless an occasional emoji genuinely fits. "
-    "Math: write simple math in plain text (for example x^2, (a)/(b), sqrt(x)), not LaTeX.",
+    "Math: small things stay in plain text (x^2, 3 x 4, a/b). Any formula with a fraction, root, sum, integral, limit or matrix goes on its own lines inside double dollar signs, for example $$x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$$, with the closing $$ on the same line or after it. Never put LaTeX inside a table, a list item or a card; write those in plain text. Never write a single dollar sign for maths.",
 
     "CHARTS: When numbers are easier to see than to read, add a chart as a fenced block with the language chart and "
     "compact JSON, like:\n"
