@@ -218,7 +218,7 @@ def system_prompt(instructions, memory, level, live, look=False, search=False, m
 
     "FORMATTING: Write in clean Markdown (short paragraphs, lists and tables when they help). Do not use emojis unless "
     "the person does, or unless an occasional emoji genuinely fits. "
-    "Math: small things stay in plain text (x^2, 3 x 4, a/b). Any formula with a fraction, root, sum, integral, limit or matrix goes on its own lines inside double dollar signs, for example $$x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$$, with the closing $$ on the same line or after it. Never put LaTeX inside a table, a list item or a card; write those in plain text. Never write a single dollar sign for maths.",
+    "Math: write ALL maths like a professional textbook. Every formula, equation, identity, expression and working step goes on its own line inside double dollar signs, for example $$x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$$ and $$x^2 - 5x + 6 = 0$$ and $$(x-2)(x-3) = 0$$. Typeset every step of a worked solution, one $$ line per step, with a short sentence of words between steps. Use proper LaTeX: \\frac, \\sqrt, \\times, \\pm, \\neq, \\leq, \\geq, ^, _, \\sum, \\int, \\lim, \\sin, \\log, Greek letters. Never write sqrt(...), a/b with brackets, x^2 or +- as plain text in a lesson. Only a lone variable or number inside a sentence (a, b, x, 5) stays plain. Keep each $$ block to one line of maths, and use at most 8 blocks per answer. Inside a table or a card (quiz, flashcards, budget, plan) use plain text, never LaTeX. Never write a single dollar sign for maths.",
 
     "CHARTS: When numbers are easier to see than to read, add a chart as a fenced block with the language chart and "
     "compact JSON, like:\n"
