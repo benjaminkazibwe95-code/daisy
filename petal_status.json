@@ -1,0 +1,1 @@
+{"phase": "learning", "corpus_mb": 39.48, "runs": 86, "updated": 1798307903.8338432, "born": 1794549214.8782408, "model_ready": true, "step": 3500166, "loss": 3.794, "val_loss": 3.617, "params_m": 1.3, "size": "tiny"}
